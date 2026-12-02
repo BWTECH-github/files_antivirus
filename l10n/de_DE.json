@@ -56,6 +56,10 @@
     "Scanner exit status or signature to search" : "Status beim Beenden der Suche oder zu suchende Signatur",
     "Description" : "Beschreibung",
     "Mark as" : "Markiert als",
-    "Add a rule" : "Regel hinzufügen"
+    "Add a rule" : "Regel hinzufügen",
+    "Save rule" : "Regel speichern",
+    "Delete rule" : "Regel löschen",
+    "The file could not be checked for viruses. Upload cannot be completed, please try again." : "Die Datei konnte nicht auf Viren geprüft werden. Das Hochladen kann nicht abgeschlossen werden, bitte versuchen Sie es erneut.",
+    "You can change this value in the system configuration (config.php)." : "Sie können diesen Wert in der Systemkonfiguration (config.php) ändern."
 },"pluralForm" :"nplurals=2; plural=(n != 1);"
 }

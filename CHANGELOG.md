@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [1.3.13] - 2026-12-02
+
+### Fixed
+
+- Deutsche Übersetzungen vollständig: fehlende Texte ergänzt, Deutsch (Schweiz) und Deutsch (Österreich) vollständig. Der Hinweis zur Systemkonfiguration ist übersetzbar.
+
 ## [1.3.12] - 2026-11-17
 
 ### Fixed
