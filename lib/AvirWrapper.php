@@ -14,6 +14,7 @@
 namespace OCA\Files_Antivirus;
 
 use OC\Files\Storage\Wrapper\Wrapper;
+use OC\Files\Stream\Close;
 use OCA\Files_Antivirus\Scanner\InitException;
 use OCA\Files_Antivirus\Scanner\IScanner;
 use OCP\Files\FileContentNotAllowedException;
@@ -108,39 +109,93 @@ class AvirWrapper extends Wrapper {
 	 * @return resource | bool
 	 */
 	public function fopen($path, $mode) { // @phpstan-ignore-line
-		$stream = $this->storage->fopen($path, $mode);
+		if (!$this->isWritingMode($mode) || !$this->isScannableSize($path)) {
+			return $this->storage->fopen($path, $mode);
+		}
 
-		if (\is_resource($stream)
-			&& $this->isWritingMode($mode)
-			&& $this->isScannableSize($path)
-		) {
-			try {
-				$scanner = $this->scannerFactory->getScanner();
-				$scanner->initScanner(basename($path));
-				return CallBackWrapper::wrap(
-					$stream,
-					null,
-					function ($data) use ($scanner) {
-						$scanner->onAsyncData($data);
-					},
-					function () use ($scanner, $path) {
-						$this->onScanComplete($scanner, $path, true);
-					}
-				);
-			} catch (InitException $e) {
-				$this->logger->logException($e, ['app' => 'files_antivirus']);
-				throw new ForbiddenException(L10n::getEnduserNotification($this->l10n), true, $e);
-			} catch (\Exception $e) {
-				// Sicherheit vor Verfügbarkeit: Vorher wurde hier nur gewarnt und
-				// der UNGEPRÜFTE Datenstrom zurückgegeben - jeder Fehler beim
-				// Aufsetzen des Scans ließ die Datei ohne Prüfung durch.
-				$message = 	\implode(' ', [ __CLASS__, __METHOD__, $e->getMessage()]);
-				$this->logger->error($message, ['app' => 'files_antivirus']);
-				@\fclose($stream);
-				throw new ForbiddenException(L10n::getEnduserNotification($this->l10n), true, $e);
+		// Erst der Scanner, dann die Datei: Das Öffnen leert sie. Speicher ohne
+		// Zwischendatei (S3, Freigaben anderer Server) ersetzten sonst die
+		// vorhandene Datei durch eine leere, sobald der Scanner nicht antwortete.
+		try {
+			$scanner = $this->scannerFactory->getScanner();
+			$scanner->initScanner(basename($path));
+		} catch (InitException $e) {
+			$this->logger->logException($e, ['app' => 'files_antivirus']);
+			throw new ForbiddenException(L10n::getEnduserNotification($this->l10n), true, $e);
+		} catch (\Exception $e) {
+			// Sicherheit vor Verfügbarkeit: Vorher wurde hier nur gewarnt und
+			// der UNGEPRÜFTE Datenstrom zurückgegeben - jeder Fehler beim
+			// Aufsetzen des Scans ließ die Datei ohne Prüfung durch.
+			$message = 	\implode(' ', [ __CLASS__, __METHOD__, $e->getMessage()]);
+			$this->logger->error($message, ['app' => 'files_antivirus']);
+			throw new ForbiddenException(L10n::getEnduserNotification($this->l10n), true, $e);
+		}
+
+		$stream = false;
+		try {
+			$stream = $this->storage->fopen($path, $mode);
+		} finally {
+			if (!\is_resource($stream)) {
+				$scanner->shutdownScanner();
 			}
 		}
-		return $stream;
+		if (!\is_resource($stream)) {
+			return $stream;
+		}
+
+		$onWrite = function ($data) use ($scanner) {
+			$scanner->onAsyncData($data);
+		};
+		if ($this->canDiscardContent()) {
+			return CallbackWrapper::wrap($stream, null, $onWrite, null, null, function ($stream) use ($scanner, $path) {
+				$this->completeScanBeforeClosing($scanner, $path, $stream);
+			});
+		}
+		return CallbackWrapper::wrap($stream, null, $onWrite, function () use ($scanner, $path) {
+			if ($this->isDiscarding()) {
+				// abgebrochener Upload: Der Kern löscht die Zwischendatei, ein Urteil braucht niemand
+				$scanner->shutdownScanner();
+				return;
+			}
+			$this->onScanComplete($scanner, $path, true);
+		});
+	}
+
+	/**
+	 * Speicher ohne Zwischendatei übernehmen den Inhalt erst beim Schließen. Bis
+	 * dahin steht dort noch die vorhandene Datei, und der neue Inhalt lässt sich
+	 * verwerfen (Close::discard() gibt es ab owncloud.online 11.1.5).
+	 */
+	private function canDiscardContent(): bool {
+		return !$this->storage->usePartFile() && \method_exists(Close::class, 'discard');
+	}
+
+	private function isDiscarding(): bool {
+		return \method_exists(Close::class, 'isDiscarding') && Close::isDiscarding();
+	}
+
+	/**
+	 * Prüft den Inhalt, bevor der Speicher ihn übernimmt. Danach bliebe nur, die
+	 * Datei zu löschen - und damit auch die bisherige, saubere Fassung.
+	 *
+	 * @param IScanner $scanner
+	 * @param string $path
+	 * @param resource $stream
+	 *
+	 * @throws FileContentNotAllowedException
+	 */
+	private function completeScanBeforeClosing(IScanner $scanner, string $path, $stream): void {
+		if ($this->isDiscarding()) {
+			// abgebrochener Upload: Der Inhalt wird verworfen, ein Urteil braucht niemand
+			$scanner->shutdownScanner();
+			return;
+		}
+		try {
+			$this->onScanComplete($scanner, $path, false);
+		} catch (\Exception $e) {
+			Close::discard($stream);
+			throw $e;
+		}
 	}
 
 	/**

@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [2.0.3] - 2026-12-27
+
+### Fixed
+
+- Speicher, die eine Datei erst als Ganzes übernehmen (S3, Google Drive, Freigaben anderer Server): Wurde ein Upload als Virus erkannt oder ließ er sich nicht prüfen, löschte die App auch die vorhandene, saubere Fassung der Datei. Jetzt fällt das Urteil, bevor der Speicher den neuen Inhalt übernimmt, und die vorhandene Datei bleibt. Das wirkt ab owncloud.online 11.1.5, mit älteren Versionen bleibt es beim bisherigen Verhalten.
+- Startet der Scanner wegen eines unerwarteten Fehlers nicht, wird die Datei gar nicht erst geöffnet. Vorher blieb auf solchen Speichern eine leere Datei zurück.
+- Bricht ein Upload ab, wartet der Server nicht mehr auf ein Urteil über den halben Inhalt (ab owncloud.online 11.1.5).
+
 ## [2.0.2] - 2026-11-20
 
 Redesign-Linie: übernimmt aus main 1.3.12.

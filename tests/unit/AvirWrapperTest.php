@@ -11,6 +11,7 @@ namespace OCA\Files_Antivirus\Tests\unit;
 use OC\Files\Storage\Storage;
 use OC\Files\Storage\Temporary;
 use OC\Files\Storage\Wrapper\Wrapper;
+use OC\Files\Stream\Close;
 use OC\User\LoginException;
 use OCA\Files_Antivirus\AvirWrapper;
 use OCA\Files_Antivirus\RequestHelper;
@@ -222,6 +223,149 @@ class AvirWrapperTest extends TestBase {
 		@\fclose($fd);
 	}
 
+	/**
+	 * S3, Google Drive und Freigaben anderer Server ersetzen die Datei erst beim
+	 * Schließen. Ein abgelehnter Upload darf die vorhandene Datei nicht löschen.
+	 */
+	public function dataVerdicts(): array {
+		return [
+			'infected' => [\OCA\Files_Antivirus\Status::SCANRESULT_INFECTED],
+			'not checked' => [\OCA\Files_Antivirus\Status::SCANRESULT_UNCHECKED],
+		];
+	}
+
+	/**
+	 * @dataProvider dataVerdicts
+	 */
+	public function testRefusedUploadKeepsTheExistingFileWithoutPartFile(int $verdict): void {
+		$storage = $this->storageWithoutPartFiles();
+		$storage->content['bericht.txt'] = 'bisherige Fassung';
+		$wrapper = $this->getWrapperWithScanner($this->scannerWithVerdict($verdict), $storage);
+
+		$fd = $wrapper->fopen('bericht.txt', 'w');
+		\fwrite($fd, 'neue Fassung');
+		try {
+			\fclose($fd);
+			self::fail('Upload wurde angenommen');
+		} catch (FileContentNotAllowedException $e) {
+			self::assertSame($verdict === \OCA\Files_Antivirus\Status::SCANRESULT_UNCHECKED, $e->getRetry());
+		}
+
+		self::assertSame(['bericht.txt' => 'bisherige Fassung'], $storage->content);
+	}
+
+	public function testCleanUploadReplacesTheFileWithoutPartFile(): void {
+		$storage = $this->storageWithoutPartFiles();
+		$storage->content['bericht.txt'] = 'bisherige Fassung';
+		$scanner = $this->scannerWithVerdict(\OCA\Files_Antivirus\Status::SCANRESULT_CLEAN);
+		$scanner->expects(self::once())->method('onAsyncData')->with('neue Fassung');
+
+		$fd = $this->getWrapperWithScanner($scanner, $storage)->fopen('bericht.txt', 'w');
+		\fwrite($fd, 'neue Fassung');
+		\fclose($fd);
+
+		self::assertSame(['bericht.txt' => 'neue Fassung'], $storage->content);
+	}
+
+	public function dataScannerErrors(): array {
+		return [
+			'not reachable' => [new InitException('clamd antwortet nicht')],
+			'any other error' => [new \RuntimeException('boom')],
+		];
+	}
+
+	/**
+	 * @dataProvider dataScannerErrors
+	 */
+	public function testScannerThatCannotStartKeepsTheExistingFile(\Exception $error): void {
+		$storage = $this->storageWithoutPartFiles();
+		$storage->content['bericht.txt'] = 'bisherige Fassung';
+		$scanner = $this->createMock(\OCA\Files_Antivirus\Scanner\IScanner::class);
+		$scanner->method('initScanner')->willThrowException($error);
+
+		try {
+			$this->getWrapperWithScanner($scanner, $storage)->fopen('bericht.txt', 'w');
+			self::fail('Upload wurde angenommen');
+		} catch (ForbiddenException $e) {
+			self::assertTrue($e->getRetry());
+		}
+
+		self::assertSame(['bericht.txt' => 'bisherige Fassung'], $storage->content);
+	}
+
+	public function dataPartFiles(): array {
+		return [
+			'without part file' => [false],
+			'with part file' => [true],
+		];
+	}
+
+	/**
+	 * Bricht der Upload ab, verwirft der Kern den Strom. Dann soll auch niemand
+	 * mehr auf den Scanner warten oder einen Teil der Datei als Fund melden.
+	 *
+	 * @dataProvider dataPartFiles
+	 */
+	public function testAbortedUploadIsNotScannedToTheEnd(bool $partFiles): void {
+		$storage = $partFiles ? new Temporary([]) : $this->storageWithoutPartFiles();
+		$scanner = $this->createMock(\OCA\Files_Antivirus\Scanner\IScanner::class);
+		$scanner->expects(self::never())->method('completeAsyncScan');
+		$scanner->expects(self::once())->method('shutdownScanner');
+
+		$fd = $this->getWrapperWithScanner($scanner, $storage)->fopen('bericht.txt', 'w');
+		\fwrite($fd, 'nur der Anf');
+		Close::discard($fd);
+
+		self::assertFalse(\is_resource($fd));
+		self::assertSame([], $partFiles ? [] : $storage->content);
+	}
+
+	public function testScannerIsShutDownIfTheFileCannotBeOpened(): void {
+		$scanner = $this->createMock(\OCA\Files_Antivirus\Scanner\IScanner::class);
+		$scanner->expects(self::exactly(2))->method('shutdownScanner');
+		$storage = $this->createMock(Storage::class);
+		$storage->method('fopen')->willReturnOnConsecutiveCalls(
+			false,
+			self::throwException(new \OCP\Files\StorageNotAvailableException())
+		);
+		$wrapper = $this->getWrapperWithScanner($scanner, $storage);
+
+		self::assertFalse($wrapper->fopen('bericht.txt', 'w'));
+		$this->expectException(\OCP\Files\StorageNotAvailableException::class);
+		$wrapper->fopen('bericht.txt', 'w');
+	}
+
+	private function storageWithoutPartFiles(): Temporary {
+		return new class([]) extends Temporary {
+			/** @var array<string, string> */
+			public array $content = [];
+
+			public function usePartFile() {
+				return false;
+			}
+
+			public function fopen($path, $mode) {
+				$tmpFile = \OC::$server->getTempManager()->getTemporaryFile();
+				Close::registerCallback($tmpFile, function ($tmpFile) use ($path) {
+					$this->content[$path] = \file_get_contents($tmpFile);
+				});
+				return \fopen('close://' . $tmpFile, $mode);
+			}
+
+			public function unlink($path) {
+				unset($this->content[$path]);
+				return true;
+			}
+		};
+	}
+
+	private function scannerWithVerdict(int $verdict): \OCA\Files_Antivirus\Scanner\IScanner {
+		$status = \OCA\Files_Antivirus\Status::create($verdict, 'Test');
+		$scanner = $this->createMock(\OCA\Files_Antivirus\Scanner\IScanner::class);
+		$scanner->method('completeAsyncScan')->willReturn($status);
+		return $scanner;
+	}
+
 	private function uncheckedScanner(): \OCA\Files_Antivirus\Scanner\IScanner {
 		// Status ist final; ein frischer Status steht auf SCANRESULT_UNCHECKED -
 		// genau das, was ein abgebrochener Scan zurückgibt.
@@ -232,13 +376,13 @@ class AvirWrapperTest extends TestBase {
 		return $scanner;
 	}
 
-	private function getWrapperWithScanner($scanner): AvirWrapper {
+	private function getWrapperWithScanner($scanner, ?Storage $storage = null): AvirWrapper {
 		$factory = $this->getMockBuilder(\OCA\Files_Antivirus\ScannerFactory::class)
 			->disableOriginalConstructor()
 			->getMock();
 		$factory->method('getScanner')->willReturn($scanner);
 		return new AvirWrapper([
-			'storage' => new Temporary([]),
+			'storage' => $storage ?? new Temporary([]),
 			'appConfig' => $this->config,
 			'scannerFactory' => $factory,
 			'l10n' => $this->l10n,
