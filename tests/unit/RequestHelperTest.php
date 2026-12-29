@@ -13,12 +13,13 @@ use OCA\DAV\Upload\FutureFile;
 use OCA\Files_Antivirus\AppInfo\Application;
 use OCA\Files_Antivirus\Dav\AntivirusPlugin;
 use OCA\Files_Antivirus\RequestHelper;
+use OCP\Files\IHomeStorage;
 use OCP\ILogger;
 use OCP\IRequest;
-use OCP\IUser;
 use OCP\IUserSession;
 use PHPUnit\Framework\MockObject\MockObject;
-use Sabre\DAV\Exception\NotFound;
+use Sabre\DAV\IFile;
+use Sabre\DAV\INode;
 use Sabre\DAV\Server;
 use Sabre\DAV\Tree;
 
@@ -33,10 +34,7 @@ class RequestHelperTest extends TestBase {
 	 */
 	private $storage;
 
-	/**
-	 * @var string
-	 */
-	private $owner = 'anon';
+	private bool $isHome = true;
 
 	public function setUp(): void {
 		parent::setUp();
@@ -48,8 +46,14 @@ class RequestHelperTest extends TestBase {
 			->disableOriginalConstructor()
 			->getMock();
 		$this->storage
-			->method('getOwner')
-			->willReturn($this->owner);
+			->method('instanceOfStorage')
+			->willReturnCallback(fn ($class) => $this->isHome && $class === IHomeStorage::class);
+	}
+
+	public function tearDown(): void {
+		(new RequestHelper($this->request))->setAssembledSize(null);
+		unset($_SERVER['HTTP_OC_CHUNKED']);
+		parent::tearDown();
 	}
 
 	public function testPublicUploadSize(): void {
@@ -94,49 +98,111 @@ class RequestHelperTest extends TestBase {
 		$this->assertNull($uploadSize);
 	}
 
+	public function dataChunkAreas(): array {
+		return [
+			'uploads' => ['uploads/bericht.txt', false],
+			'uploads, alte Teile' => ['uploads/bericht.txt', true],
+			'cache, alte Teile' => ['cache/bericht.txt', true],
+		];
+	}
+
 	/**
-	 * @throws NotFound
+	 * Im eigenen Speicher der Konten liegen dort die Teile, auf externen
+	 * Speichern sind es gewöhnliche Ordner: Dort wird geprüft.
+	 *
+	 * @dataProvider dataChunkAreas
 	 */
-	public function testCachedSize(): void {
-		$davPath = "files/$this->owner/fileName";
-		$movePath = "files/fileName";
-		$size = 1500;
+	public function testChunkAreaExistsOnlyInTheHomeStorage(string $path, bool $isLegacyChunk): void {
+		if ($isLegacyChunk) {
+			$_SERVER['HTTP_OC_CHUNKED'] = '1';
+		}
+		$requestHelper = new RequestHelper($this->createRequest('PUT', '/remote.php', '', '12'));
 
-		$this->request
-			->method('getMethod')
-			->willReturn('MOVE');
+		$this->assertNull($requestHelper->getUploadSize($this->storage, $path));
+		$this->isHome = false;
+		$this->assertSame(12, $requestHelper->getUploadSize($this->storage, $path));
+	}
 
-		$node = $this->getMockBuilder(FutureFile::class)
-			->disableOriginalConstructor()
-			->getMock();
-		$node
-			->method('getSize')
-			->willReturn($size);
+	public function dataStoragePaths(): array {
+		return [
+			'wie in der Anfrage' => ['files/Ordner/Übersicht.pdf'],
+			'Zwischendatei' => ['files/Ordner/Übersicht.pdf.ocTransferId444531916.part'],
+			'Zwischendatei mit part_file_in_storage => false' => ['files/0cc175b9c0f1b6a831c399e269772661.ocTransferId444531916.part'],
+			'empfangene Freigabe' => ['files/Projekte/2026/Übersicht.pdf'],
+			'externer Speicher' => ['Ordner/Übersicht.pdf'],
+		];
+	}
 
+	/**
+	 * Ein Mac schickt „Ü“ als „U“ mit Punkten, im Speicher steht es
+	 * zusammengesetzt. Welchen Namen die Datei dort trägt, spielt keine Rolle.
+	 *
+	 * @dataProvider dataStoragePaths
+	 */
+	public function testAssembledUploadIsScannedUnderAnyName(string $storagePath): void {
+		$node = $this->createMock(FutureFile::class);
+		$node->method('getSize')->willReturn(1500);
+		$this->createPlugin($node)->beforeMove('uploads/anon/1/.file', "files/anon/Ordner/U\u{308}bersicht.pdf");
+
+		$requestHelper = new RequestHelper($this->createRequest('MOVE'));
+
+		$this->assertSame(1500, $requestHelper->getUploadSize($this->storage, $storagePath));
+	}
+
+	public function testOrdinaryMoveIsNotAnUpload(): void {
+		$this->createPlugin($this->createMock(IFile::class))->beforeMove('files/anon/a.txt', 'files/anon/b.txt');
+
+		$requestHelper = new RequestHelper($this->createRequest('MOVE'));
+
+		$this->assertNull($requestHelper->getUploadSize($this->storage, 'files/b.txt'));
+	}
+
+	public function dataRequests(): array {
+		return [
+			'Collabora speichert' => ['POST', '/apps/richdocuments/wopi/files/12_abc/contents', true],
+			'Collabora speichert unter' => ['POST', '/apps/richdocuments/wopi/files/12_abc', true],
+			'andere Collabora-App' => ['POST', '/apps/oco_office/wopi/files/12/contents', true],
+			'kodierter Pfad' => ['POST', '/apps/richdocuments/%77opi/files/12_abc/contents', true],
+			'Collabora liest' => ['GET', '/apps/richdocuments/wopi/files/12_abc/contents', false],
+			'andere Anfrage der App' => ['POST', '/apps/richdocuments/ajax/documents/create', false],
+			'Ordner mit diesem Namen' => ['POST', '/apps/files/ajax/apps/x/wopi/files/', false],
+		];
+	}
+
+	/**
+	 * @dataProvider dataRequests
+	 */
+	public function testDocumentSaveIsRecognised(string $method, string $pathInfo, bool $expected): void {
+		$requestHelper = new RequestHelper($this->createRequest($method, '/index.php', $pathInfo, '7'));
+
+		$this->assertSame($expected, $requestHelper->isDocumentSave());
+		$this->assertSame($expected ? 7 : null, $requestHelper->getUploadSize($this->storage, 'files/bericht.odt'));
+	}
+
+	public function testUnreadablePathInfoIsNoDocumentSave(): void {
+		$this->request->method('getMethod')->willReturn('POST');
+		$this->request->method('getPathInfo')->willThrowException(new \Exception());
+
+		$this->assertFalse((new RequestHelper($this->request))->isDocumentSave());
+	}
+
+	private function createRequest(string $method, string $script = '/remote.php', string $pathInfo = '', string $length = '0'): IRequest {
+		$request = $this->createMock(IRequest::class);
+		$request->method('getMethod')->willReturn($method);
+		$request->method('getScriptName')->willReturn($script);
+		$request->method('getPathInfo')->willReturn($pathInfo);
+		$request->method('getHeader')->with('CONTENT_LENGTH')->willReturn($length);
+		return $request;
+	}
+
+	private function createPlugin(INode $source): AntivirusPlugin {
 		$tree = $this->createMock(Tree::class);
-		$tree
-			->method('getNodeForPath')
-			->willReturn($node);
-
+		$tree->method('getNodeForPath')->willReturn($source);
 		$server = $this->createMock(Server::class);
 		$server->tree = $tree;
 
-		$user =$this->createMock(IUser::class);
-		$userSession = $this->createMock(IUserSession::class);
-		$userSession->method('getUser')->willReturn($user);
-
-		$logger = $this->createMock(ILogger::class);
-
-		$plugin = new AntivirusPlugin(new Application(), $userSession, $logger);
+		$plugin = new AntivirusPlugin(new Application(), $this->createMock(IUserSession::class), $this->createMock(ILogger::class));
 		$plugin->initialize($server);
-		$plugin->beforeMove('/something/.file', $davPath);
-
-		$requestHelper = new RequestHelper($this->request);
-		$requestHelper->setSizeForPath($davPath, $size);
-		$uploadSize = $requestHelper->getUploadSize(
-			$this->storage,
-			$movePath
-		);
-		$this->assertEquals($size, $uploadSize);
+		return $plugin;
 	}
 }

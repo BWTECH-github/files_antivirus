@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [2.0.4] - 2026-12-29
+
+### Fixed
+
+- Sicherheit: Einige Wege, eine Datei hochzuladen, liefen am Scanner vorbei. Die App prüft jetzt auch
+  - Uploads in Teilen (große Dateien), deren Name zerlegte Umlaute enthält, wie Macs sie schicken – im eigenen Bereich, in empfangenen Freigaben und beim Überschreiben einer vorhandenen Datei;
+  - Uploads in Teilen, wenn in der `config.php` `part_file_in_storage` auf `false` steht;
+  - Uploads in einen Ordner „uploads“ in der obersten Ebene eines externen Speichers (beim alten Verfahren für Teile auch „cache“);
+  - Dokumente, die Collabora speichert (Apps richdocuments und oco_office).
+- Sicherheit: Hochgeladene Teile lassen sich nicht mehr mit COPY aus `remote.php/dav/uploads` in die Dateien kopieren. Geprüft wird beim Zusammensetzen mit MOVE, so machen es alle Clients.
+
+### Geändert
+
+- Collabora: Das vorhandene Dokument wird erst ersetzt, wenn der Scanner den neuen Inhalt freigegeben hat. Bei einem Fund, und solange der Scanner nicht antwortet, wird nicht gespeichert und das vorhandene Dokument bleibt, wie schon beim Texteditor und bei ONLYOFFICE.
+
+Der Hintergrundlauf (`av_scan_background`, ab Werk an) prüft Dateien nach, die über diese Wege in die eigenen Bereiche der Konten gekommen sind; einen Fund löscht er nur mit `av_infected_action` = `delete`. Externe Speicher prüft er nicht.
+
 ## [2.0.3] - 2026-12-27
 
 ### Fixed

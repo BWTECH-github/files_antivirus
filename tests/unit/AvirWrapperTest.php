@@ -20,7 +20,10 @@ use OCA\Files_Antivirus\Tests\util\DummyClam;
 use OCP\AppFramework\QueryException;
 use OCP\Files\FileContentNotAllowedException;
 use OCP\Files\ForbiddenException;
+use OCP\Files\NotPermittedException;
 use OCP\IL10N;
+use OCP\ITempManager;
+use org\bovigo\vfs\vfsStream;
 use Test\Util\User\Dummy;
 
 class AvirWrapperTest extends TestBase {
@@ -41,6 +44,8 @@ class AvirWrapperTest extends TestBase {
 	 * @var string
 	 */
 	protected $skeletonDirectory;
+
+	private ?ITempManager $tempManager = null;
 
 	public static function setUpBeforeClass(): void {
 		parent::setUpBeforeClass();
@@ -335,6 +340,151 @@ class AvirWrapperTest extends TestBase {
 		$wrapper->fopen('bericht.txt', 'w');
 	}
 
+	/**
+	 * Collabora speichert mit POST und schreibt ohne Zwischendatei in das
+	 * vorhandene Dokument. Nach einem Fund muss es noch da sein.
+	 *
+	 * @dataProvider dataVerdicts
+	 */
+	public function testRefusedDocumentSaveKeepsTheDocument(int $verdict): void {
+		$this->requestHelper->method('isDocumentSave')->willReturn(true);
+		$storage = new Temporary([]);
+		$storage->file_put_contents('bericht.odt', 'bisherige Fassung');
+		$scanner = $this->scannerWithVerdict($verdict);
+		$scanner->expects(self::once())->method('onAsyncData')->with('neue Fassung');
+
+		$fd = $this->getWrapperWithScanner($scanner, $storage)->fopen('bericht.odt', 'w');
+		\fwrite($fd, 'neue Fassung');
+		try {
+			\fclose($fd);
+			self::fail('Dokument wurde angenommen');
+		} catch (NotPermittedException $e) {
+			self::assertSame('bisherige Fassung', $storage->file_get_contents('bericht.odt'));
+		}
+	}
+
+	/**
+	 * Mit ForbiddenException antwortet der Kern 403, und Collabora beendet die Sitzung.
+	 *
+	 * @dataProvider dataScannerErrors
+	 */
+	public function testDocumentStaysOpenIfTheScannerCannotStart(\Exception $error): void {
+		$this->requestHelper->method('isDocumentSave')->willReturn(true);
+		$storage = new Temporary([]);
+		$storage->file_put_contents('bericht.odt', 'bisherige Fassung');
+		$scanner = $this->createMock(\OCA\Files_Antivirus\Scanner\IScanner::class);
+		$scanner->method('initScanner')->willThrowException($error);
+
+		try {
+			$this->getWrapperWithScanner($scanner, $storage)->fopen('bericht.odt', 'w');
+			self::fail('Dokument wurde angenommen');
+		} catch (NotPermittedException $e) {
+			self::assertSame('bisherige Fassung', $storage->file_get_contents('bericht.odt'));
+		}
+	}
+
+	/**
+	 * @dataProvider dataPartFiles
+	 */
+	public function testCleanDocumentIsSaved(bool $partFiles): void {
+		$this->requestHelper->method('isDocumentSave')->willReturn(true);
+		$storage = $partFiles ? new Temporary([]) : $this->storageWithoutPartFiles();
+		$content = \str_repeat('0123456789', 2000);
+
+		$fd = $this->getWrapperWithScanner($this->scannerWithVerdict(\OCA\Files_Antivirus\Status::SCANRESULT_CLEAN), $storage)
+			->fopen('bericht.odt', 'wb');
+		foreach (\str_split($content, 8192) as $chunk) {
+			self::assertSame(\strlen($chunk), \fwrite($fd, $chunk));
+		}
+		\fclose($fd);
+
+		self::assertSame($content, $partFiles ? $storage->file_get_contents('bericht.odt') : $storage->content['bericht.odt']);
+	}
+
+	public function testDiscardedDocumentSaveKeepsTheDocument(): void {
+		$this->requestHelper->method('isDocumentSave')->willReturn(true);
+		$storage = new Temporary([]);
+		$storage->file_put_contents('bericht.odt', 'bisherige Fassung');
+		$scanner = $this->createMock(\OCA\Files_Antivirus\Scanner\IScanner::class);
+		$scanner->expects(self::never())->method('completeAsyncScan');
+		$scanner->expects(self::once())->method('shutdownScanner');
+
+		$fd = $this->getWrapperWithScanner($scanner, $storage)->fopen('bericht.odt', 'w');
+		\fwrite($fd, 'nur der Anf');
+		Close::discard($fd);
+
+		self::assertSame('bisherige Fassung', $storage->file_get_contents('bericht.odt'));
+	}
+
+	/**
+	 * Zwischenspeicher voll: Der halbe Inhalt wäre sauber, ersetzt aber kein Dokument.
+	 */
+	public function testDocumentStaysIfThereIsNoSpaceToCheckTheNewContent(): void {
+		$this->requestHelper->method('isDocumentSave')->willReturn(true);
+		vfsStream::setup('tmp');
+		vfsStream::setQuota(5);
+		$this->tempManager = $this->createMock(ITempManager::class);
+		$this->tempManager->method('getTemporaryFile')->willReturn(vfsStream::url('tmp/buffer'));
+		$storage = new Temporary([]);
+		$storage->file_put_contents('bericht.odt', 'bisherige Fassung');
+
+		$fd = $this->getWrapperWithScanner($this->scannerWithVerdict(\OCA\Files_Antivirus\Status::SCANRESULT_CLEAN), $storage)
+			->fopen('bericht.odt', 'w');
+		@\fwrite($fd, 'neue Fassung');
+		try {
+			\fclose($fd);
+			self::fail('Speichern wurde bestätigt');
+		} catch (NotPermittedException $e) {
+			self::assertSame('bisherige Fassung', $storage->file_get_contents('bericht.odt'));
+		} finally {
+			vfsStream::setQuota(-1);
+		}
+	}
+
+	/**
+	 * Voller oder unerreichbarer Speicher: Wer schreibt, muss es erfahren.
+	 */
+	public function dataFailingTargets(): array {
+		return [
+			'voll' => ['/dev/full'],
+			'nicht zu öffnen' => [null],
+		];
+	}
+
+	/**
+	 * @dataProvider dataFailingTargets
+	 */
+	public function testDocumentThatCannotBeStoredIsNotConfirmed(?string $target): void {
+		$this->requestHelper->method('isDocumentSave')->willReturn(true);
+		$storage = $this->createMock(Storage::class);
+		$storage->method('usePartFile')->willReturn(true);
+		$storage->expects(self::once())->method('fopen')->with('bericht.odt', 'w')
+			->willReturn($target === null ? false : \fopen($target, 'w'));
+
+		$fd = $this->getWrapperWithScanner($this->scannerWithVerdict(\OCA\Files_Antivirus\Status::SCANRESULT_CLEAN), $storage)
+			->fopen('bericht.odt', 'w');
+		\fwrite($fd, 'neue Fassung');
+
+		$this->expectException(NotPermittedException::class);
+		@\fclose($fd);
+	}
+
+	/**
+	 * Nur vollständiges Ersetzen lässt sich zurückhalten.
+	 */
+	public function testOtherModesReachTheStorageDirectly(): void {
+		$this->requestHelper->method('isDocumentSave')->willReturn(true);
+		$storage = new Temporary([]);
+		$storage->file_put_contents('bericht.odt', 'bisher');
+
+		$fd = $this->getWrapperWithScanner($this->scannerWithVerdict(\OCA\Files_Antivirus\Status::SCANRESULT_CLEAN), $storage)
+			->fopen('bericht.odt', 'a');
+		\fwrite($fd, ' und mehr');
+		\fclose($fd);
+
+		self::assertSame('bisher und mehr', $storage->file_get_contents('bericht.odt'));
+	}
+
 	private function storageWithoutPartFiles(): Temporary {
 		return new class([]) extends Temporary {
 			/** @var array<string, string> */
@@ -388,6 +538,7 @@ class AvirWrapperTest extends TestBase {
 			'l10n' => $this->l10n,
 			'logger' => $this->container->query('Logger'),
 			'requestHelper' => $this->requestHelper,
+			'tempManager' => $this->tempManager ?? \OC::$server->getTempManager(),
 		]);
 	}
 
@@ -403,6 +554,7 @@ class AvirWrapperTest extends TestBase {
 			'l10n' => $this->l10n,
 			'logger' => $this->container->query('Logger'),
 			'requestHelper' => $this->requestHelper,
+			'tempManager' => $this->tempManager ?? \OC::$server->getTempManager(),
 		]);
 	}
 

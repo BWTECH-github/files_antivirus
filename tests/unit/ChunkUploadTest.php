@@ -106,6 +106,7 @@ class ChunkUploadTest extends TestBase {
 				'l10n' => $this->l10n,
 				'logger' => $this->container->query('Logger'),
 				'requestHelper' => $this->container->query('RequestHelper'),
+				'tempManager' => \OC::$server->getTempManager(),
 			]);
 		}
 

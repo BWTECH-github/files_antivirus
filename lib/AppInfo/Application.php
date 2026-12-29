@@ -160,7 +160,8 @@ class Application extends App {
 							'scannerFactory' => $scannerFactory,
 							'l10n' => $l10n,
 							'logger' => $logger,
-							'requestHelper' => $requestHelper
+							'requestHelper' => $requestHelper,
+							'tempManager' => $this->getContainer()->getServer()->getTempManager()
 						]
 					);
 				} else { // @phpstan-ignore-line

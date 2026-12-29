@@ -11,6 +11,7 @@
 
 namespace OCA\Files_Antivirus\Tests\unit\Dav;
 
+use OCA\DAV\Upload\RootCollection as UploadRoot;
 use OCA\Files_Antivirus\AppInfo\Application;
 use OCA\Files_Antivirus\Dav\AntivirusPlugin;
 use OCA\Files_Antivirus\IScannable;
@@ -22,7 +23,10 @@ use OCP\ILogger;
 use OCP\IUser;
 use OCP\IUserSession;
 use Sabre\DAV\Exception\Forbidden;
+use Sabre\DAV\ICollection;
 use Sabre\DAV\INode;
+use Sabre\DAV\Server;
+use Sabre\DAV\Tree;
 
 /**
  * Sabre ruft beforeCreateFile (neue Datei) und beforeWriteContent (vorhandene
@@ -139,6 +143,48 @@ class AntivirusPluginTest extends TestBase {
 
 		$this->expectException(Forbidden::class);
 		$this->callHook($this->createPlugin(false), $hook, 'public-calendars/token/probe.ics', $data);
+	}
+
+	public function providesUploadPaths(): array {
+		return [
+			'ein Teil' => ['uploads/admin/1/00001'],
+			'zusammengesetzt' => ['uploads/admin/1/.file'],
+			'ganzer Upload' => ['uploads/admin/1'],
+			'alle Uploads' => ['uploads/admin'],
+		];
+	}
+
+	/**
+	 * Teile werden erst beim Zusammensetzen mit MOVE geprüft.
+	 *
+	 * @dataProvider providesUploadPaths
+	 */
+	public function testUploadsCannotBeCopiedIntoTheFiles(string $source): void {
+		$this->expectException(Forbidden::class);
+
+		$this->createPluginOnServer($this->createMock(UploadRoot::class))->beforeCopy($source);
+	}
+
+	public function testOrdinaryFilesCanBeCopied(): void {
+		self::assertTrue($this->createPluginOnServer($this->createMock(UploadRoot::class))->beforeCopy('files/admin/uploads/a.txt'));
+		self::assertTrue($this->createPluginOnServer($this->createMock(UploadRoot::class))->beforeCopy('uploads.txt'));
+	}
+
+	/**
+	 * remote.php/webdav zeigt die Dateien des Kontos selbst.
+	 */
+	public function testOwnFolderNamedUploadsCanBeCopied(): void {
+		self::assertTrue($this->createPluginOnServer($this->createMock(ICollection::class))->beforeCopy('uploads/a.txt'));
+	}
+
+	private function createPluginOnServer(INode $uploads): AntivirusPlugin {
+		$tree = $this->createMock(Tree::class);
+		$tree->method('getNodeForPath')->with('uploads')->willReturn($uploads);
+		$server = $this->createMock(Server::class);
+		$server->tree = $tree;
+		$plugin = $this->createPlugin(true);
+		$plugin->initialize($server);
+		return $plugin;
 	}
 
 	/**

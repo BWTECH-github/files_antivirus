@@ -18,8 +18,10 @@ use OC\Files\Stream\Close;
 use OCA\Files_Antivirus\Scanner\InitException;
 use OCA\Files_Antivirus\Scanner\IScanner;
 use OCP\Files\FileContentNotAllowedException;
+use OCP\Files\NotPermittedException;
 use OCP\IL10N;
 use OCP\ILogger;
+use OCP\ITempManager;
 use OCP\Files\ForbiddenException;
 use Icewind\Streams\CallbackWrapper;
 
@@ -56,6 +58,8 @@ class AvirWrapper extends Wrapper {
 	 */
 	protected $requestHelper;
 
+	private ITempManager $tempManager;
+
 	/**
 	 * @param array $parameters
 	 */
@@ -66,6 +70,7 @@ class AvirWrapper extends Wrapper {
 		$this->l10n = $parameters['l10n'];
 		$this->logger = $parameters['logger'];
 		$this->requestHelper = $parameters['requestHelper'];
+		$this->tempManager = $parameters['tempManager'];
 	}
 
 	/**
@@ -121,14 +126,18 @@ class AvirWrapper extends Wrapper {
 			$scanner->initScanner(basename($path));
 		} catch (InitException $e) {
 			$this->logger->logException($e, ['app' => 'files_antivirus']);
-			throw new ForbiddenException(L10n::getEnduserNotification($this->l10n), true, $e);
+			throw $this->refusal(new ForbiddenException(L10n::getEnduserNotification($this->l10n), true, $e));
 		} catch (\Exception $e) {
 			// Sicherheit vor Verfügbarkeit: Vorher wurde hier nur gewarnt und
 			// der UNGEPRÜFTE Datenstrom zurückgegeben - jeder Fehler beim
 			// Aufsetzen des Scans ließ die Datei ohne Prüfung durch.
 			$message = 	\implode(' ', [ __CLASS__, __METHOD__, $e->getMessage()]);
 			$this->logger->error($message, ['app' => 'files_antivirus']);
-			throw new ForbiddenException(L10n::getEnduserNotification($this->l10n), true, $e);
+			throw $this->refusal(new ForbiddenException(L10n::getEnduserNotification($this->l10n), true, $e));
+		}
+
+		if (\rtrim($mode, 'bt') === 'w' && $this->requestHelper->isDocumentSave() && !$this->canDiscardContent()) {
+			return $this->holdBackUntilScanned($scanner, $path);
 		}
 
 		$stream = false;
@@ -159,6 +168,52 @@ class AvirWrapper extends Wrapper {
 			}
 			$this->onScanComplete($scanner, $path, true);
 		});
+	}
+
+	/**
+	 * Collabora speichert ohne Zwischendatei. Schon das Öffnen leerte das
+	 * vorhandene Dokument, und nach einem Fund bliebe nur, es zu löschen. Der neue
+	 * Inhalt wartet deshalb neben dem Speicher auf das Urteil.
+	 *
+	 * @return resource
+	 */
+	private function holdBackUntilScanned(IScanner $scanner, string $path) {
+		$buffer = $this->tempManager->getTemporaryFile();
+		$received = 0;
+		$onWrite = function ($data) use ($scanner, &$received) {
+			$received += \strlen($data);
+			$scanner->onAsyncData($data);
+		};
+		return CallbackWrapper::wrap(\fopen($buffer, 'wb'), null, $onWrite, function () use ($scanner, $path, $buffer, &$received) {
+			if ($this->isDiscarding()) {
+				$scanner->shutdownScanner();
+				return;
+			}
+			$this->onScanComplete($scanner, $path, false);
+			$this->storeScannedContent($buffer, $received, $path);
+		});
+	}
+
+	/**
+	 * @throws NotPermittedException Wer schreibt, erfährt beim Schließen nur über
+	 *                               eine Ausnahme, dass nichts gespeichert wurde
+	 */
+	private function storeScannedContent(string $buffer, int $size, string $path): void {
+		\clearstatcache(true, $buffer);
+		$source = \filesize($buffer) === $size ? \fopen($buffer, 'rb') : false;
+		if (!$source) {
+			// Zwischenspeicher voll: Mit dem halben Inhalt nicht das Dokument ersetzen
+			throw new NotPermittedException('Not enough space to check the document for viruses');
+		}
+		$target = $this->storage->fopen($path, 'w');
+		list(, $stored) = \OC_Helper::streamCopy($source, $target);
+		\fclose($source);
+		if (\is_resource($target)) {
+			\fclose($target);
+		}
+		if (!$stored) {
+			throw new NotPermittedException('Could not write the document');
+		}
 	}
 
 	/**
@@ -199,7 +254,18 @@ class AvirWrapper extends Wrapper {
 	}
 
 	/**
+	 * Aus ForbiddenException wird die Antwort 403. Collabora hält sie für eine
+	 * abgelaufene Anmeldung und beendet das Bearbeiten, auch wenn nur der Scanner
+	 * gerade nicht antwortet. Mit 500 bleibt das Dokument offen, und Speichern
+	 * geht später noch.
+	 */
+	private function refusal(ForbiddenException $e): \Exception {
+		return $this->requestHelper->isDocumentSave() ? new NotPermittedException($e->getMessage(), 0, $e) : $e;
+	}
+
+	/**
 	 * @throws FileContentNotAllowedException
+	 * @throws NotPermittedException beim Speichern aus Collabora
 	 */
 	private function onScanComplete(IScanner $scanner, string $path, bool $shouldDelete): void {
 		$status = $scanner->completeAsyncScan();
@@ -230,13 +296,13 @@ class AvirWrapper extends Wrapper {
 				$this->unlink($path);
 			}
 
-			throw new FileContentNotAllowedException(
+			throw $this->refusal(new FileContentNotAllowedException(
 				$this->l10n->t(
 					'Virus %s is detected in the file. Upload cannot be completed.',
 					[$status->getDetails()]
 				),
 				false
-			);
+			));
 		}
 
 		// Nicht infiziert heißt noch nicht sauber: SCANRESULT_UNCHECKED entsteht,
@@ -255,10 +321,10 @@ class AvirWrapper extends Wrapper {
 			if ($shouldDelete) {
 				$this->unlink($path);
 			}
-			throw new FileContentNotAllowedException(
+			throw $this->refusal(new FileContentNotAllowedException(
 				$this->l10n->t('The file could not be checked for viruses. Upload cannot be completed, please try again.'),
 				true
-			);
+			));
 		}
 	}
 

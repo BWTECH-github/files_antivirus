@@ -15,15 +15,19 @@ PHP-8.4-Fork für owncloud.online.
 * Sie prüft Uploads über öffentliche Freigabelinks: ein Sabre-Plugin greift
   `beforeCreateFile` und `beforeWriteContent` ab, wenn keine Sitzung angemeldet
   ist.
-* Sie prüft im Hintergrund Dateien, die noch nie geprüft wurden oder deren ETag
-  sich seit der letzten Prüfung geändert hat.
+* Sie prüft Dokumente, die Collabora speichert, bevor sie die vorhandene Datei
+  ersetzen. Bei einem Fund, und solange der Scanner nicht antwortet, bleibt das
+  vorhandene Dokument stehen.
+* Sie prüft im Hintergrund Dateien in den eigenen Bereichen der Konten, die noch
+  nie geprüft wurden oder deren ETag sich seit der letzten Prüfung geändert hat.
 * Jeder Fund erzeugt einen Eintrag im Log der App (`files_antivirus`). Funde im
   Hintergrundlauf und beim Hochladen durch angemeldete Nutzer erzeugen
   zusätzlich einen Aktivitätseintrag vom Typ `virus_detected`.
 
 Nicht geprüft werden: Verzeichnisse, leere Dateien, die einzelnen Teilstücke
-eines Chunk-Uploads (geprüft wird die fertig zusammengesetzte Datei) und beim
-Hochladen Dateien oberhalb der Größengrenze (siehe unten).
+eines Chunk-Uploads (geprüft wird die fertig zusammengesetzte Datei), beim
+Hochladen Dateien oberhalb der Größengrenze (siehe unten) und im Hintergrundlauf
+Dateien auf externen Speichern.
 
 ## Betriebsarten
 

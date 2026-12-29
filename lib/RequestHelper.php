@@ -13,8 +13,8 @@
 
 namespace OCA\Files_Antivirus;
 
-use OC\Cache\CappedMemoryCache;
 use OC\Files\Storage\Storage;
+use OCP\Files\IHomeStorage;
 use \OCP\IRequest;
 
 /**
@@ -24,20 +24,21 @@ use \OCP\IRequest;
  */
 class RequestHelper {
 	/**
-	 * Präfix für den pfadunabhängigen Fallback-Cache-Key beim Assembly-MOVE.
-	 * NUL-Byte im Präfix, damit kein realer Dateipfad kollidieren kann.
-	 */
-	public const MOVE_SIZE_PREFIX = "move-size\0";
-
-	/**
 	 * @var  IRequest
 	 */
 	private $request;
 
 	/**
-	 * @var CappedMemoryCache
+	 * Größe der Datei, die diese Anfrage aus hochgeladenen Teilen zusammensetzt.
+	 * Bewusst ohne Pfad: Im Speicher heißt sie oft anders als in der Anfrage –
+	 * Umlaute eines Macs kommen zerlegt an, empfangene Freigaben haben einen
+	 * eigenen Pfad, und mit part_file_in_storage => false trägt die Zwischendatei
+	 * einen Zufallsnamen. Statisch, weil DAV-Plugin und Speicherhülle eigene
+	 * Objekte dieser Klasse haben können.
+	 *
+	 * @var int|float|null
 	 */
-	private static $fileSizeCache;
+	private static $assembledSize;
 
 	/**
 	 * RequestHelper constructor.
@@ -49,23 +50,27 @@ class RequestHelper {
 	}
 
 	/**
-	 * @return CappedMemoryCache
+	 * @param int|float|null $size
 	 */
-	public function getCache() {
-		if (self::$fileSizeCache === null) {
-			self::$fileSizeCache = new CappedMemoryCache();
-		}
-		return self::$fileSizeCache;
+	public function setAssembledSize($size): void {
+		self::$assembledSize = $size;
 	}
 
 	/**
-	 * @param string $path
-	 * @param string $size
-	 *
-	 * @return void
+	 * Speichert gerade Collabora ein Dokument? Es schickt den Inhalt mit POST an
+	 * die WOPI-Schnittstelle der App (richdocuments, oco_office), und die schreibt
+	 * ihn ohne Zwischendatei in die vorhandene Datei.
 	 */
-	public function setSizeForPath($path, $size) {
-		$this->getCache()->set($path, $size);
+	public function isDocumentSave(): bool {
+		if ($this->request->getMethod() !== 'POST') {
+			return false;
+		}
+		try {
+			$path = \rawurldecode($this->request->getPathInfo() ?: '');
+		} catch (\Exception $e) {
+			return false;
+		}
+		return \preg_match('|^/apps/[^/]+/wopi/files/|', $path) === 1;
 	}
 
 	/**
@@ -81,33 +86,13 @@ class RequestHelper {
 		$requestMethod = $this->request->getMethod();
 
 		// Handle MOVE first
-		// the size is cached by the app dav plugin in this case
+		// the size is remembered by the app dav plugin in this case
 		if ($requestMethod === 'MOVE') {
-			// remove .ocTransferId444531916.part from part files
-			$cleanedPath = \preg_replace(
-				'|\.ocTransferId\d+\.part$|',
-				'',
-				$path
-			);
-			// cache uses dav path in /files/$user/path format
-			$translatedPath = \preg_replace(
-				'|^files/|',
-				'files/' . $storage->getOwner('/') . '/',
-				$cleanedPath
-			);
-			$cachedSize = $this->getCache()->get($translatedPath);
-			if ($cachedSize > 0) {
-				return $cachedSize;
-			}
-			// Bei Uploads in empfangene Shares (Jail auf der Owner-Storage) weicht
-			// der interne Pfad vom Empfänger-DAV-Pfad ab, unter dem beforeMove die
-			// Größe cached — Fallback über den Zieldateinamen
-			$cachedSize = $this->getCache()->get(
-				self::MOVE_SIZE_PREFIX . \basename($cleanedPath)
-			);
-			if ($cachedSize > 0) {
-				return $cachedSize;
-			}
+			return self::$assembledSize > 0 ? self::$assembledSize : null;
+		}
+
+		if ($this->isDocumentSave()) {
+			return (int)$this->request->getHeader('CONTENT_LENGTH');
 		}
 
 		// Are we uploading anything?
@@ -122,13 +107,16 @@ class RequestHelper {
 
 		// v1 && v2 Chunks are not scanned
 		// gilt auch für public.php: Public-Link-Web-Uploads nutzen dasselbe
-		// Legacy-Chunking, gescannt wird erst die assemblierte Datei
-		if (\strpos($path, 'uploads/') === 0) {
+		// Legacy-Chunking, gescannt wird erst die assemblierte Datei.
+		// Die Ablage für Teile gibt es nur im eigenen Speicher der Konten. Auf
+		// externen Speichern sind „uploads“ und „cache“ gewöhnliche Ordner.
+		$isHome = $storage->instanceOfStorage(IHomeStorage::class);
+		if ($isHome && \strpos($path, 'uploads/') === 0) {
 			return null;
 		}
 
 		if (\OC_FileChunking::isWebdavChunk()) {
-			if (\strpos($path, 'cache/') === 0) {
+			if ($isHome && \strpos($path, 'cache/') === 0) {
 				return null;
 			}
 			// Assembly beim finalen Legacy-Chunk: das av_max_file_size-Limit muss

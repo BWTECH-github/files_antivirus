@@ -14,9 +14,9 @@
 namespace OCA\Files_Antivirus\Dav;
 
 use OCA\DAV\Upload\FutureFile;
+use OCA\DAV\Upload\RootCollection as UploadRoot;
 use OCA\Files_Antivirus\AppInfo\Application;
 use OCA\Files_Antivirus\Content;
-use OCA\Files_Antivirus\RequestHelper;
 use OCA\Files_Antivirus\Resource;
 use OCA\Files_Antivirus\Status;
 use OCP\AppFramework\QueryException;
@@ -75,6 +75,7 @@ class AntivirusPlugin extends ServerPlugin {
 	public function initialize(Server $server) {
 		$this->davServer = $server;
 		$this->davServer->on('beforeMove', [$this, 'beforeMove'], 1);
+		$this->davServer->on('beforeCopy', [$this, 'beforeCopy'], 1);
 		$this->davServer->on('beforeCreateFile', [$this, 'beforeCreateFile']);
 		$this->davServer->on('beforeWriteContent', [$this, 'beforeWriteContent']);
 	}
@@ -90,17 +91,26 @@ class AntivirusPlugin extends ServerPlugin {
 	public function beforeMove($source, $destination) {
 		$sourceNode = $this->davServer->tree->getNodeForPath($source);
 		if ($sourceNode instanceof FutureFile) {
-			$finalSize = $sourceNode->getSize();
-			$requestHelper = $this->application->getContainer()->query('RequestHelper');
-			$requestHelper->setSizeForPath($destination, $finalSize);
-			// Zusätzlich pfadunabhängig cachen: bei MOVEs in empfangene Shares
-			// kann RequestHelper den Empfänger-DAV-Pfad nicht aus dem internen
-			// Owner-Storage-Pfad rekonstruieren (Mount-Name/Owner-Pfad differieren),
-			// sonst bliebe der Assembly-Scan aus (fail-open)
-			$requestHelper->setSizeForPath(
-				RequestHelper::MOVE_SIZE_PREFIX . \basename($destination),
-				$finalSize
-			);
+			$this->application->getContainer()->query('RequestHelper')->setAssembledSize($sourceNode->getSize());
+		}
+		return true;
+	}
+
+	/**
+	 * Hochgeladene Teile prüft erst das Zusammensetzen (MOVE von „.file“). Mit
+	 * COPY kämen sie ungeprüft in die Dateien. Kein Client braucht das.
+	 *
+	 * @param string $source
+	 *
+	 * @throws Forbidden
+	 * @throws NotFound
+	 */
+	public function beforeCopy($source): bool {
+		// Über remote.php/webdav ist „uploads“ ein gewöhnlicher Ordner
+		if (\strtok($source, '/') === 'uploads'
+			&& $this->davServer->tree->getNodeForPath('uploads') instanceof UploadRoot
+		) {
+			throw new Forbidden('An upload can only be completed with MOVE');
 		}
 		return true;
 	}
